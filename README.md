@@ -13,10 +13,15 @@ An offline, CPU-only **Cascaded Hybrid RFQ Parser** that converts short, messy B
 
 | File | Description |
 |---|---|
-| `parse.py` | Main parser exposing `parse_rfq(text: str) -> dict` (Tier 1 rules + Tier 2 fuzzy residual-token scorer; optional Tier 3 local GGUF LLM block included and commented out) |
-| `requirements.txt` | Pinned dependency: `rapidfuzz==3.14.3` |
+| `parse.py` | Main parser exposing `parse_rfq(text: str) -> dict` (Tier 1 rules + Tier 2 fuzzy residual-token scorer + active optional Tier 3 local `Qwen2.5-1.5B-Instruct` GGUF manager that auto-degrades silently when absent) |
+| `requirements.txt` | Core pinned dependency: `rapidfuzz==3.14.3` |
+| `requirements-llm.txt` | Optional CPU-only Tier 3 runtime: `llama-cpp-python==0.3.38` + `huggingface-hub==0.36.2` |
+| `scripts/setup_llm.py` | Downloads & SHA-256 verifies `Qwen2.5-1.5B-Instruct` (or `0.5B`) GGUF into `./models/` and runs a CPU smoke test |
+| `scripts/bench_llm.py` | A/B benchmark comparing Tier 1+2 vs Tier 1+2+3 (accuracy delta, fixes/regressions, latency, stats) |
+| `trace.py` | Per-case `[PASS]`/`[FAIL]` tracer inspired by `score.py` (supports `--only fail`, `--field`, `--out`) |
 | `finaltest.jsonl` | Combined, deduplicated benchmark of **3,707** unique labelled RFQ messages across all 7 categories |
 | `NOTE.md` | Concise one-page technical note (4 options evaluated, benchmark score, 3 failing cases + fixes, 1,000-example plan, buyer validation metrics, AI/tools disclosure) |
+| `.gitignore` | Excludes `models/`, `*.gguf`, `.venv-llm/`, and caches (model weights are not pushed to GitHub) |
 | `README.md` | This overview and setup guide |
 
 *(Note: Place the scoring script `score.py` alongside these files to run evaluation directly.)*
@@ -53,7 +58,7 @@ We evaluated four design options and selected a **cascaded hybrid** combining de
 1. **Deterministic Rules + Gazetteer (Selected — Tier 1):** Fast and exact for structured formats, Indian number words, spec/trap masking, and known Indian/world trade hubs.
 2. **Classic NLP — TF-IDF + spaCy (Rejected):** No training data is provided (training TF-IDF on synthetic templates would be circular), and spaCy performs poorly on short, lowercase Hinglish text.
 3. **Fuzzy Residual-Token Scorer via `rapidfuzz` (Selected — Tier 2):** Resolves leftover ambiguities and typos after Tier 1 masking using position, Hinglish cues, and edit similarity—zero training required.
-4. **Local CPU GGUF LLM via `llama-cpp-python` (Optional — Tier 3, currently commented out):** Span-only fallback for the hardest flagged messages so deterministic Python still owns all math and city substring checks.
+4. **Local CPU GGUF LLM via `llama-cpp-python` (Optional — Tier 3, auto-on when model exists):** `LocalLLMManager` uses `Qwen2.5-1.5B-Instruct` (`Q4_K_M`) with Qwen2.5 ChatML formatting, per-field domain rules, and dynamic GBNF JSON constraints only for flagged/unresolved fields. Silently degrades to Tier 1+2 when `llama_cpp` or `./models/*.gguf` is absent.
 
 ```mermaid
 flowchart LR
@@ -63,7 +68,7 @@ flowchart LR
     D -- "CLEAN" --> F["6-Key Output Validator"]
     D -- "CONFLICT / UNRESOLVED / FLAGGED" --> E["Tier 2: Residual-Token & rapidfuzz Scorer"]
     E --> F
-    E -. "Optional (commented out)" .-> G["Tier 3: Local GGUF LLM (llama-cpp-python)"]
+    E -. "Optional (auto-on if .gguf present)" .-> G["Tier 3: Local GGUF LLM (Qwen2.5-1.5B via llama-cpp-python)"]
     G -.-> F
 ```
 
@@ -159,14 +164,71 @@ Full details are documented in [NOTE.md](NOTE.md). Three representative failures
 
 ---
 
-## Enabling the Optional Local LLM (Tier 3)
+## Setting Up the Optional Local LLM (Tier 3 — `Qwen2.5-1.5B-Instruct`)
 
-Tier 3 (`OptionalLocalLLMFallback` using `llama-cpp-python` with dynamic GBNF JSON constraints and 35s batch / 5s per-message circuit breakers) is already implemented and **commented out** in `parse.py` so installations stay lightweight and fast.
+Model weights (`*.gguf`, ~1.12 GB) are **not** stored in this repository. Tier 3 is already wired into `parse.py` (`LocalLLMManager`) and **auto-enables** whenever `llama-cpp-python` is installed and a `.gguf` model exists in `./models/` (otherwise it silently falls back to Tier 1+2).
 
-To enable it locally:
-1. Uncomment `OptionalLocalLLMFallback` / `_TIER3_FALLBACK` and its 2-line call inside `parse_rfq()` in `parse.py`.
-2. Install the runtime: `pip install llama-cpp-python`
-3. Download a small quantized `.gguf` instruct model (e.g., `Qwen2.5-0.5B/1.5B-Instruct-GGUF` or `Qwen3.5-2B` Q4_K_M) into `./models/` (auto-discovered), or point to it using the model-path environment variable referenced in `parse.py`.
+### 1. Create a Python 3.12 (or 3.10+) environment & install the CPU wheel
+
+`requirements-llm.txt` uses prebuilt CPU wheels — no `cmake` or C++ compilation required:
+
+```bash
+# Using uv (recommended)
+uv venv --python 3.12 .venv-llm
+uv pip install --python .venv-llm/bin/python -r requirements.txt -r requirements-llm.txt
+
+# Or using standard pip
+python3 -m venv .venv-llm
+source .venv-llm/bin/activate
+pip install -r requirements.txt -r requirements-llm.txt
+```
+
+### 2. Download & verify the `Qwen2.5-1.5B-Instruct` GGUF model
+
+```bash
+# Default: Qwen2.5-1.5B-Instruct Q4_K_M (~1.12 GB) -> ./models/
+.venv-llm/bin/python scripts/setup_llm.py --model qwen2.5-1.5b
+
+# Smaller/faster alternative (~0.4 GB):
+.venv-llm/bin/python scripts/setup_llm.py --model qwen2.5-0.5b
+```
+
+This downloads the model into `./models/`, writes `models/manifest.json` with its SHA-256 checksum, and runs a quick CPU load/decode smoke test.
+
+*(If you already have the `.gguf` file stored elsewhere, skip downloading and set `export KYPSON_LLM_MODEL=/path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf`.)*
+
+### 3. Run scoring, tracing, and A/B benchmarks
+
+> **Note:** Always run with `.venv-llm/bin/python` when you want Qwen active; system `python3` will silently skip Tier 3 if `llama-cpp-python` isn't installed globally.
+
+```bash
+# Score with Tier 3 active
+.venv-llm/bin/python score.py finaltest.jsonl
+
+# Trace exact pass/fail cases (inspired by score.py)
+.venv-llm/bin/python trace.py my_tests.jsonl --only fail
+.venv-llm/bin/python trace.py finaltest.jsonl --field location --out trace_out.jsonl
+
+# A/B benchmark (Tier 1+2 vs Tier 1+2+3) with debug logs
+KYPSON_LLM_DEBUG=1 .venv-llm/bin/python scripts/bench_llm.py --data finaltest.jsonl --limit 40 --seed 42
+```
+
+### 4. Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KYPSON_LLM_ENABLED` | `auto` | `auto` (on if model + runtime exist), `1` (force on), or `0` (Tier 1+2 only) |
+| `KYPSON_LLM_MODEL` | `./models/*.gguf` | Explicit path to a local `.gguf` file |
+| `KYPSON_LLM_N_THREADS` | `min(4, cpu_count)` | CPU thread count for `llama.cpp` |
+| `KYPSON_LLM_N_CTX` | `768` | Context window size |
+| `KYPSON_LLM_BATCH_BUDGET_S` | `0` *(unlimited)* | Optional total wall-clock cap in seconds (e.g. `45` for strict `<60s` evals) |
+| `KYPSON_LLM_MSG_TIMEOUT_S` | `12.0` | Per-call real-time `StoppingCriteria` timeout in seconds |
+| `KYPSON_LLM_DEBUG` | `0` | Set `1` to log per-call JSON, latency, and changes to `stderr` |
+
+### Measured Tier 3 Performance (Intel i5-8250U, 4 CPU threads, `Qwen2.5-1.5B-Instruct Q4_K_M`)
+- **Cold load:** `~1.8–2.1s` | **Warm per-call latency:** `~2.3–3.7s`
+- **Hard `WRONG & FLAGGED` slice (15 real errors from `finaltest.jsonl`):** **`10 / 15 (66.7%)` fixed** (`category: 5/5`, `quantity: 3/5`, `location: 2/5`), `0` timeouts, `0` errors
+- **Anti-hallucination guards:** Both `location` and `quantity` spans must appear verbatim in `raw_text` (prompt-example leaks are rejected); `parse_indian_number_span()` handles ranges like `"1.5-2 ton"` → `1.5`.
 
 ---
 

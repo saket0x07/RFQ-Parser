@@ -17,12 +17,15 @@ Implements a 3-tier field-level escalation pipeline:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import glob
 import json
 import os
 import re
+import sys
+import threading
 import time
 from typing import Any
 
@@ -444,6 +447,12 @@ def parse_indian_number_span(span_text: str) -> int | float | None:
         return None
     s = re.sub(r"(?<=\d),(?=\d)", "", span_text.strip().lower())
     s = re.sub(r"[–—−]", "-", s)
+    # Strip trailing order/container units so ranges like "1.5-2 ton" match cleanly
+    s = re.sub(
+        r"\s+(?:pc|pcs|piece|pieces|peice|peices|pices|picess|pis|nos|no|units?|kg|kgs|kilo|kilos|kilograms?|mt|mts|tons?|tonnes?|metric\s+tons?|metric\s+tonnes?|bags?|sacks?|box|boxes|cartons?|pouches|pouch|rolls?)\s*$",
+        "",
+        s,
+    ).strip()
     # Range: take lower bound (first number) if form like "10-15" or "1.5-2 lac" or "5000 to 10000"
     range_m = re.match(
         r"^\s*(\d+(?:\.\d+)?)\s*(k|l|cr|crore|crores|lac|lacs|lakh|lakhs|hazaar|hazar|hzar|hajar)?\s*(?:-|to)\s*"
@@ -1832,164 +1841,483 @@ def _extract_location(doc: NormalizedDoc) -> tuple[str | None, str]:
 
 
 # ---------------------------------------------------------------------------
-# Tier 3: Optional Local CPU GGUF LLM Fallback (DISABLED — commented out)
-# To re-enable: uncomment this class + `_TIER3_FALLBACK` and the 2-line call
-# inside `parse_rfq()` near the bottom of this file.
+# Tier 3: Optional Local CPU GGUF LLM Query Manager (auto-on if model present)
+# Controlled via env vars:
+#   KYPSON_LLM_ENABLED=auto|1|0    (default: auto)
+#   KYPSON_LLM_MODEL=/path/to.gguf (default: <repo>/models/*.gguf)
+#   KYPSON_LLM_N_THREADS=4         (default: min(4, cpu_count))
+#   KYPSON_LLM_N_CTX=768           (default: 768)
+#   KYPSON_LLM_BATCH_BUDGET_S=0    (default: unlimited; set >0 to cap total s)
+#   KYPSON_LLM_MSG_TIMEOUT_S=12.0  (real-time StoppingCriteria cap)
+#   KYPSON_LLM_DEBUG=0|1           (default: 0; logs to stderr when 1)
 # ---------------------------------------------------------------------------
 
-# class OptionalLocalLLMFallback:
-#     """Lazy-loaded local llama.cpp span extractor with strict CPU budget guards."""
-#
-#     def __init__(self, batch_budget_s: float = 35.0, per_msg_timeout_s: float = 5.0) -> None:
-#         self.batch_budget_s = batch_budget_s
-#         self.per_msg_timeout_s = per_msg_timeout_s
-#         self._elapsed_s = 0.0
-#         self._initialized = False
-#         self._available = False
-#         self._llm: Any = None
-#         self._llama_grammar_cls: Any = None
-#
-#     def _find_model_path(self) -> str | None:
-#         env_path = os.environ.get("KYPSON_LLM_MODEL", "").strip()
-#         if env_path and os.path.isfile(env_path):
-#             return env_path
-#         base_dir = os.path.dirname(os.path.abspath(__file__))
-#         for pattern in (
-#             os.path.join(base_dir, "models", "*.gguf"),
-#             os.path.join(os.getcwd(), "models", "*.gguf"),
-#         ):
-#             matches = sorted(glob.glob(pattern))
-#             if matches:
-#                 return matches[0]
-#         return None
-#
-#     def _lazy_load(self) -> bool:
-#         if self._initialized:
-#             return self._available
-#         self._initialized = True
-#
-#         model_path = self._find_model_path()
-#         if not model_path:
-#             self._available = False
-#             return False
-#
-#         try:
-#             import llama_cpp  # type: ignore
-#             from llama_cpp import Llama, LlamaGrammar  # type: ignore
-#         except Exception:
-#             self._available = False
-#             return False
-#
-#         try:
-#             self._llm = Llama(
-#                 model_path=model_path,
-#                 n_ctx=512,
-#                 n_threads=max(1, min(4, os.cpu_count() or 2)),
-#                 verbose=False,
-#             )
-#             self._llama_grammar_cls = LlamaGrammar
-#             self._available = True
-#         except Exception:
-#             self._llm = None
-#             self._available = False
-#         return self._available
-#
-#     @staticmethod
-#     def _build_dynamic_gbnf(fields: list[str]) -> str:
-#         """Build a minimal JSON GBNF grammar restricted to the flagged/unresolved keys."""
-#         cat_gbnf = " | ".join(f'"\\"{c}\\""' for c in CATEGORIES)
-#         unit_gbnf = '"\\"pcs\\"" | "\\"kg\\"" | "\\"mt\\"" | "null"'
-#         str_or_null = 'string | "null"'
-#         int_or_null = 'integer | "null"'
-#
-#         field_rules: list[str] = []
-#         for f in fields:
-#             if f == "category":
-#                 field_rules.append(f'"\\"category\\"" ":" ws ({cat_gbnf})')
-#             elif f == "quantity":
-#                 field_rules.append(f'"\\"quantity\\"" ":" ws ({str_or_null})')
-#             elif f == "unit":
-#                 field_rules.append(f'"\\"unit\\"" ":" ws ({unit_gbnf})')
-#             elif f == "gsm":
-#                 field_rules.append(f'"\\"gsm\\"" ":" ws ({int_or_null})')
-#             elif f == "micron":
-#                 field_rules.append(f'"\\"micron\\"" ":" ws ({int_or_null})')
-#             elif f == "location":
-#                 field_rules.append(f'"\\"location\\"" ":" ws ({str_or_null})')
-#
-#         body = ' "," ws '.join(field_rules)
-#         return (
-#             f'root ::= "{{" ws {body} ws "}}"\n'
-#             'ws ::= [ \\t\\n]*\n'
-#             'integer ::= [0-9]+\n'
-#             'string ::= "\\"" [^"\\\\\\n]{0,40} "\\""\n'
-#         )
-#
-#     def resolve_flagged(
-#         self, raw_text: str, current: dict[str, Any], flagged_fields: list[str]
-#     ) -> dict[str, Any]:
-#         """Resolve only flagged/unresolved fields within circuit-breaker limits."""
-#         if not flagged_fields or self._elapsed_s >= self.batch_budget_s:
-#             return current
-#         if not self._lazy_load():
-#             return current
-#
-#         t0 = time.monotonic()
-#         try:
-#             gbnf_src = self._build_dynamic_gbnf(flagged_fields)
-#             grammar = self._llama_grammar_cls.from_string(gbnf_src)
-#             prompt = (
-#                 "Extract ONLY these packaging RFQ fields as JSON. "
-#                 "For quantity return the exact raw text span (e.g. \"2.5 lac\"). "
-#                 "For location copy the exact city/country substring from the message or null.\n"
-#                 f"Fields: {', '.join(flagged_fields)}\n"
-#                 f"Message: {raw_text}\nJSON:"
-#             )
-#             resp = self._llm(
-#                 prompt,
-#                 max_tokens=32,
-#                 temperature=0.0,
-#                 grammar=grammar,
-#             )
-#             dt = time.monotonic() - t0
-#             self._elapsed_s += dt
-#             if dt > self.per_msg_timeout_s:
-#                 return current
-#
-#             raw_json = resp["choices"][0]["text"].strip()
-#             parsed = json.loads(raw_json)
-#             if not isinstance(parsed, dict):
-#                 return current
-#
-#             updated = dict(current)
-#             if "category" in flagged_fields and parsed.get("category") in CATEGORIES:
-#                 updated["category"] = parsed["category"]
-#             if "quantity" in flagged_fields and isinstance(parsed.get("quantity"), str):
-#                 qty_val = parse_indian_number_span(parsed["quantity"])
-#                 if qty_val is not None:
-#                     updated["quantity"] = qty_val
-#             if "unit" in flagged_fields and parsed.get("unit") in VALID_UNITS:
-#                 updated["unit"] = parsed["unit"]
-#             if "gsm" in flagged_fields:
-#                 g = parsed.get("gsm")
-#                 if isinstance(g, int) and not isinstance(g, bool) and 20 <= g <= 2000:
-#                     updated["gsm"] = g
-#             if "micron" in flagged_fields:
-#                 mc = parsed.get("micron")
-#                 if isinstance(mc, int) and not isinstance(mc, bool) and 5 <= mc <= 1000:
-#                     updated["micron"] = mc
-#             if "location" in flagged_fields and isinstance(parsed.get("location"), str):
-#                 loc = _clean_location_surface(parsed["location"])
-#                 idx = raw_text.lower().find(loc.lower())
-#                 if loc and idx != -1 and _is_valid_place_candidate(loc.lower()):
-#                     updated["location"] = raw_text[idx : idx + len(loc)]
-#             return updated
-#         except Exception:
-#             self._elapsed_s += time.monotonic() - t0
-#             return current
-#
-#
-# _TIER3_FALLBACK = OptionalLocalLLMFallback()
+_LLM_SYSTEM_BASE = (
+    "You are an expert Indian B2B packaging RFQ extractor. "
+    "Handle Hinglish and typos. Output ONLY valid JSON matching the requested keys."
+)
+
+_LLM_FIELD_RULES: dict[str, str] = {
+    "category": (
+        "category rules:\n"
+        "- fibc: jumbo/bulk/big/ton/builder bag, tn bg, swl, 500-2000kg capacity bag\n"
+        "- bopp_bag: BOPP laminated/printed woven bag (NOT film/roll)\n"
+        "- woven_sack: PP/HDPE woven sack/bag, wvn sck, raffia, bori, chini/cement bag\n"
+        "- pouch: stand-up, zipper, spout, retort, 3-side-seal pouch\n"
+        "- film: shrink/stretch/cling/pallet wrap, BOPP/LDPE/LLDPE film or roll\n"
+        "- mono_carton: duplex/folding/tuck/SBS paperboard carton (NOT corrugated)\n"
+        "- corrugated_box: 3/5/7-ply corrugated/CFB/master/shipping box"
+    ),
+    "quantity": (
+        "quantity rule: copy ONLY the exact raw order-quantity span "
+        "(e.g. '2.5 lac', '40 hazaar', '1.5-2 ton', '500 pcs') or null. "
+        "Ignore fill/capacity weights ('50kg', '1000 kg capacity', 'swl'), "
+        "thickness ('15 mc', '25 mic', '120 gsm'), dims, rates, pincodes."
+    ),
+    "unit": "unit rule: order unit pcs, kg, mt, or null (never from fill/capacity weight).",
+    "gsm": "gsm rule: integer GSM (20-2000) or null.",
+    "micron": "micron rule: integer micron/mic/mc (5-1000) or null.",
+    "location": (
+        "location rule: copy ONLY the exact delivery city or country name verbatim from the message "
+        "(prefer destination after 'to'/'deliver to'/'export to'), or null. "
+        "Do NOT return company names (Enterprises/Packaging/Traders/Industries), person names, "
+        "regions ('south india', 'pan india'), or numbers."
+    ),
+}
+
+_LOC_HINT_PREV = frozenset(
+    {"to", "at", "in", "for", "deliver", "delivery", "dispatch", "ship", "dest", "destination", "drop", "loc", "location"}
+)
+_LOC_HINT_NEXT = frozenset({"me", "mein", "pe", "par", "bhejo", "bhejna", "bhijwana"})
+
+
+def _has_plausible_loc_hint(doc: NormalizedDoc) -> bool:
+    """Return True if unmasked leftover text has a genuine place-like signal."""
+    wl = doc.work_lower
+    for wm in re.finditer(r"[a-z][a-z\-]{3,25}", wl):
+        tok = wm.group(0)
+        if tok in _LOCATION_NON_PLACE_GUARD or doc.is_masked(wm.start(), wm.end()):
+            continue
+        raw_tok = doc.raw_slice(wm.start(), wm.end())
+        if raw_tok and raw_tok[0].isupper():
+            return True
+        left = wl[: wm.start()].rstrip()
+        if left and left[-1] in (",", "-", ":", "/", "|"):
+            return True
+        prev_words = left.split()
+        if prev_words and prev_words[-1] in _LOC_HINT_PREV:
+            return True
+        right_words = wl[wm.end() :].lstrip().split()
+        if right_words and right_words[0].strip(",.") in _LOC_HINT_NEXT:
+            return True
+    return False
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, lo: int = 1, hi: int = 8192) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return max(lo, min(hi, val))
+    except ValueError:
+        return default
+
+
+class LocalLLMManager:
+    """Thread-safe lazy llama.cpp span extractor with real CPU budget guards."""
+
+    def __init__(self, cache_size: int = 512) -> None:
+        self._lock = threading.Lock()
+        self._cache_size = cache_size
+        self._cache: OrderedDict[tuple[str, tuple[str, ...]], dict[str, Any]] = OrderedDict()
+        self.reset()
+
+    def reset(self) -> None:
+        """Reset runtime state, cache, timers, and stats (reads env lazily)."""
+        with self._lock:
+            self._initialized = False
+            self._available = False
+            self._disabled_reason: str | None = None
+            self._llm: Any = None
+            self._grammar_cls: Any = None
+            self._stopping_cls: Any = None
+            self._budget_start_s: float | None = None
+            self._consecutive_failures = 0
+            self._cache.clear()
+            self._stats: dict[str, Any] = {
+                "enabled_mode": os.environ.get("KYPSON_LLM_ENABLED", "auto").strip().lower() or "auto",
+                "model_path": None,
+                "calls": 0,
+                "cache_hits": 0,
+                "applied_updates": 0,
+                "timeouts": 0,
+                "errors": 0,
+                "load_s": 0.0,
+                "infer_s": 0.0,
+                "disabled_reason": None,
+            }
+
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._stats)
+
+    def _debug(self, msg: str) -> None:
+        if os.environ.get("KYPSON_LLM_DEBUG", "").strip() in {"1", "true", "yes"}:
+            print(f"[kypson-llm] {msg}", file=sys.stderr, flush=True)
+
+    def _is_enabled_by_env(self) -> bool:
+        mode = os.environ.get("KYPSON_LLM_ENABLED", "auto").strip().lower()
+        return mode not in {"0", "false", "no", "off"}
+
+    def _find_model_path(self) -> str | None:
+        env_path = os.environ.get("KYPSON_LLM_MODEL", "").strip()
+        if env_path:
+            return env_path if os.path.isfile(env_path) else None
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for pattern in (
+            os.path.join(base_dir, "models", "*.gguf"),
+            os.path.join(os.getcwd(), "models", "*.gguf"),
+        ):
+            matches = sorted(glob.glob(pattern))
+            if matches:
+                # Prefer Qwen2.5-1.5B-Instruct Q4_K_M if multiple exist
+                preferred = [m for m in matches if "qwen2.5-1.5b" in os.path.basename(m).lower()]
+                return preferred[0] if preferred else matches[0]
+        return None
+
+    def _remaining_budget(self) -> float:
+        raw = os.environ.get("KYPSON_LLM_BATCH_BUDGET_S", "").strip()
+        if not raw:
+            return float("inf")
+        try:
+            budget_s = float(raw)
+        except ValueError:
+            return float("inf")
+        if budget_s <= 0:
+            return float("inf")
+        if self._budget_start_s is None:
+            return budget_s
+        return budget_s - (time.monotonic() - self._budget_start_s)
+
+    def _lazy_load_locked(self) -> bool:
+        if self._initialized:
+            return self._available
+        self._initialized = True
+
+        if not self._is_enabled_by_env():
+            self._disabled_reason = "env_disabled"
+            self._stats["disabled_reason"] = self._disabled_reason
+            return False
+
+        model_path = self._find_model_path()
+        if not model_path:
+            self._disabled_reason = "model_missing"
+            self._stats["disabled_reason"] = self._disabled_reason
+            return False
+
+        self._stats["model_path"] = model_path
+        if self._budget_start_s is None:
+            self._budget_start_s = time.monotonic()
+
+        try:
+            from llama_cpp import Llama, LlamaGrammar  # type: ignore
+        except Exception as exc:
+            self._disabled_reason = f"import_error:{type(exc).__name__}"
+            self._stats["disabled_reason"] = self._disabled_reason
+            self._debug(f"unavailable: {exc}")
+            return False
+
+        try:
+            from llama_cpp import StoppingCriteriaList  # type: ignore
+
+            self._stopping_cls = StoppingCriteriaList
+        except Exception:
+            self._stopping_cls = None
+
+        n_threads = _env_int("KYPSON_LLM_N_THREADS", max(1, min(4, os.cpu_count() or 2)), lo=1, hi=64)
+        n_ctx = _env_int("KYPSON_LLM_N_CTX", 768, lo=256, hi=4096)
+
+        t0 = time.monotonic()
+        try:
+            self._llm = Llama(
+                model_path=model_path,
+                n_ctx=n_ctx,
+                n_threads=n_threads,
+                n_threads_batch=n_threads,
+                verbose=False,
+            )
+            self._grammar_cls = LlamaGrammar
+            self._available = True
+            load_s = time.monotonic() - t0
+            self._stats["load_s"] = round(load_s, 3)
+            self._debug(f"loaded {os.path.basename(model_path)} in {load_s:.2f}s (threads={n_threads}, n_ctx={n_ctx})")
+        except Exception as exc:
+            self._llm = None
+            self._available = False
+            self._disabled_reason = f"load_error:{type(exc).__name__}"
+            self._stats["disabled_reason"] = self._disabled_reason
+            self._stats["errors"] += 1
+            self._debug(f"load failed: {exc}")
+        return self._available
+
+    @staticmethod
+    def _build_dynamic_gbnf(fields: list[str]) -> str:
+        """Build a minimal JSON GBNF grammar restricted to the flagged keys."""
+        cat_gbnf = " | ".join(f'"\\"{c}\\""' for c in CATEGORIES)
+        unit_gbnf = '"\\"pcs\\"" | "\\"kg\\"" | "\\"mt\\"" | "null"'
+        str_or_null = 'string | "null"'
+        int_or_null = 'integer | "null"'
+
+        field_rules: list[str] = []
+        for f in fields:
+            if f == "category":
+                field_rules.append(f'"\\"category\\"" ":" ws ({cat_gbnf})')
+            elif f == "quantity":
+                field_rules.append(f'"\\"quantity\\"" ":" ws ({str_or_null})')
+            elif f == "unit":
+                field_rules.append(f'"\\"unit\\"" ":" ws ({unit_gbnf})')
+            elif f == "gsm":
+                field_rules.append(f'"\\"gsm\\"" ":" ws ({int_or_null})')
+            elif f == "micron":
+                field_rules.append(f'"\\"micron\\"" ":" ws ({int_or_null})')
+            elif f == "location":
+                field_rules.append(f'"\\"location\\"" ":" ws ({str_or_null})')
+
+        body = ' "," ws '.join(field_rules)
+        return (
+            f'root ::= "{{" ws {body} ws "}}"\n'
+            'ws ::= [ \\t\\n]*\n'
+            'integer ::= [0-9]+\n'
+            'string ::= "\\"" [^"\\\\\\n]{0,48} "\\""\n'
+        )
+
+    @staticmethod
+    def _build_prompt(raw_text: str, current: dict[str, Any], fields: list[str]) -> str:
+        """Build a Qwen2.5 ChatML prompt with only the rules for the flagged fields."""
+        msg = " ".join(raw_text.split())[:300]
+        rules = "\n".join(_LLM_FIELD_RULES[f] for f in fields if f in _LLM_FIELD_RULES)
+        return (
+            f"<|im_start|>system\n{_LLM_SYSTEM_BASE}\n{rules}<|im_end|>\n"
+            f"<|im_start|>user\nMessage: {msg}\nReturn JSON keys: {', '.join(fields)}<|im_end|>\n"
+            f"<|im_start|>assistant\n"
+        )
+
+    @staticmethod
+    def _merge_validated(
+        raw_text: str,
+        current: dict[str, Any],
+        parsed: dict[str, Any],
+        flagged_fields: list[str],
+        field_states: dict[str, str],
+    ) -> tuple[dict[str, Any], int]:
+        """Conservatively merge validated LLM outputs without hallucination or blind nulling."""
+        updated = dict(current)
+        changes = 0
+        raw_lower = raw_text.lower()
+
+        if "category" in flagged_fields:
+            cand = parsed.get("category")
+            st = field_states.get("category", "FLAGGED")
+            if isinstance(cand, str) and cand in CATEGORIES and cand != current.get("category"):
+                if st in {"UNRESOLVED", "CONFLICT"}:
+                    updated["category"] = cand
+                    changes += 1
+
+        if "quantity" in flagged_fields:
+            cand = parsed.get("quantity")
+            st = field_states.get("quantity", "FLAGGED")
+            if isinstance(cand, str) and cand.strip():
+                # Anti-hallucination guard: span tokens must appear verbatim in raw_text
+                norm_cand = re.sub(r"\s+", "", cand.lower())
+                norm_raw = re.sub(r"\s+", "", raw_lower)
+                qty_val = parse_indian_number_span(cand) if norm_cand in norm_raw else None
+                if qty_val is not None and (current.get("quantity") is None or st == "CONFLICT"):
+                    updated["quantity"] = qty_val
+                    changes += 1
+                    # Also infer unit from the raw span when unit is missing
+                    if updated.get("unit") is None:
+                        cl = cand.lower()
+                        if re.search(r"\b(?:mt|mts|ton|tons|tonne|tonnes)\b", cl):
+                            updated["unit"] = "mt"
+                        elif re.search(r"\b(?:kg|kgs|kilo|kilos|kilogram|kilograms)\b", cl):
+                            updated["unit"] = "kg"
+                        elif re.search(r"\b(?:pc|pcs|piece|pieces|nos|units?|bags?|boxes?|pouches|cartons?|sacks?|rolls?)\b", cl):
+                            updated["unit"] = "pcs"
+            elif cand is None and st == "CONFLICT":
+                # Keep Tier 1+2 unless truly unresolved
+                pass
+
+        if "unit" in flagged_fields:
+            cand = parsed.get("unit")
+            if isinstance(cand, str) and cand in VALID_UNITS and current.get("unit") is None:
+                if updated.get("quantity") is not None:
+                    updated["unit"] = cand
+                    changes += 1
+
+        if "gsm" in flagged_fields:
+            cand = parsed.get("gsm")
+            if isinstance(cand, int) and not isinstance(cand, bool) and 20 <= cand <= 2000:
+                if current.get("gsm") is None or field_states.get("gsm") == "CONFLICT":
+                    updated["gsm"] = cand
+                    changes += 1
+
+        if "micron" in flagged_fields:
+            cand = parsed.get("micron")
+            if isinstance(cand, int) and not isinstance(cand, bool) and 5 <= cand <= 1000:
+                if current.get("micron") is None or field_states.get("micron") == "CONFLICT":
+                    updated["micron"] = cand
+                    changes += 1
+
+        if "location" in flagged_fields:
+            cand = parsed.get("location")
+            st = field_states.get("location", "FLAGGED")
+            if isinstance(cand, str) and cand.strip():
+                loc = _clean_location_surface(cand)
+                idx = raw_lower.find(loc.lower()) if loc else -1
+                if loc and idx != -1 and _is_valid_place_candidate(loc.lower()):
+                    if current.get("location") is None or st == "CONFLICT":
+                        updated["location"] = raw_text[idx : idx + len(loc)]
+                        changes += 1
+
+        return updated, changes
+
+    def resolve_flagged(
+        self,
+        raw_text: str,
+        current: dict[str, Any],
+        flagged_fields: list[str],
+        field_states: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve only flagged/unresolved fields within real-time CPU budget guards."""
+        if not flagged_fields or not self._is_enabled_by_env():
+            return current
+
+        canonical_order = ("category", "quantity", "unit", "gsm", "micron", "location")
+        fields = [f for f in canonical_order if f in flagged_fields]
+        if not fields:
+            return current
+
+        states = field_states or {f: "FLAGGED" for f in fields}
+        cache_key = (raw_text.strip(), tuple(fields))
+
+        with self._lock:
+            if cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                self._stats["cache_hits"] += 1
+                cached = self._cache[cache_key]
+                updated, changes = self._merge_validated(raw_text, current, cached, fields, states)
+                self._stats["applied_updates"] += changes
+                return updated
+
+            if self._remaining_budget() <= 0.1:
+                if self._disabled_reason is None:
+                    self._disabled_reason = "budget_exhausted"
+                    self._stats["disabled_reason"] = self._disabled_reason
+                return current
+
+            if not self._lazy_load_locked():
+                return current
+
+            remaining = self._remaining_budget()
+            if remaining <= 0.1:
+                self._disabled_reason = "budget_exhausted"
+                self._stats["disabled_reason"] = self._disabled_reason
+                return current
+
+            per_msg_timeout = min(_env_float("KYPSON_LLM_MSG_TIMEOUT_S", 12.0), remaining)
+            max_tokens = min(96, 16 + 16 * len(fields))
+            prompt = self._build_prompt(raw_text, current, fields)
+            gbnf_src = self._build_dynamic_gbnf(fields)
+
+            timed_out = False
+            t0 = time.monotonic()
+            self._stats["calls"] += 1
+            try:
+                grammar = self._grammar_cls.from_string(gbnf_src)
+                kwargs: dict[str, Any] = {
+                    "max_tokens": max_tokens,
+                    "temperature": 0.0,
+                    "grammar": grammar,
+                }
+                if self._stopping_cls is not None:
+                    deadline = t0 + per_msg_timeout
+
+                    def _deadline_stop(_input_ids: Any, _logits: Any) -> bool:
+                        nonlocal timed_out
+                        if time.monotonic() >= deadline:
+                            timed_out = True
+                            return True
+                        return False
+
+                    kwargs["stopping_criteria"] = self._stopping_cls([_deadline_stop])
+
+                resp = self._llm(prompt, **kwargs)
+                dt = time.monotonic() - t0
+                self._stats["infer_s"] = round(float(self._stats["infer_s"]) + dt, 3)
+
+                if timed_out or dt > per_msg_timeout:
+                    self._stats["timeouts"] += 1
+                    self._consecutive_failures += 1
+                    self._debug(f"timeout ({dt:.2f}s > {per_msg_timeout:.2f}s) fields={fields}")
+                    if self._consecutive_failures >= 2:
+                        self._available = False
+                        self._disabled_reason = "consecutive_timeouts"
+                        self._stats["disabled_reason"] = self._disabled_reason
+                    return current
+
+                raw_json = resp["choices"][0]["text"].strip()
+                parsed = json.loads(raw_json)
+                if not isinstance(parsed, dict):
+                    return current
+
+                self._consecutive_failures = 0
+                if len(self._cache) >= self._cache_size:
+                    self._cache.popitem(last=False)
+                self._cache[cache_key] = parsed
+
+                updated, changes = self._merge_validated(raw_text, current, parsed, fields, states)
+                self._stats["applied_updates"] += changes
+                self._debug(
+                    f"ok {dt * 1000:.0f}ms fields={fields} out={raw_json} changes={changes} "
+                    f"rem={self._remaining_budget():.1f}s"
+                )
+                return updated
+            except Exception as exc:
+                dt = time.monotonic() - t0
+                self._stats["infer_s"] = round(float(self._stats["infer_s"]) + dt, 3)
+                self._stats["errors"] += 1
+                self._consecutive_failures += 1
+                self._debug(f"error ({dt:.2f}s) fields={fields}: {exc}")
+                if self._consecutive_failures >= 2:
+                    self._available = False
+                    self._disabled_reason = f"consecutive_errors:{type(exc).__name__}"
+                    self._stats["disabled_reason"] = self._disabled_reason
+                return current
+
+
+_TIER3_FALLBACK = LocalLLMManager()
+
+
+def get_llm_stats() -> dict[str, Any]:
+    """Return telemetry counters for the optional local Tier 3 LLM manager."""
+    return _TIER3_FALLBACK.get_stats()
+
+
+def reset_llm_state() -> None:
+    """Reset the optional local Tier 3 LLM manager (cache, timers, loaded model)."""
+    _TIER3_FALLBACK.reset()
 
 
 # ---------------------------------------------------------------------------
@@ -2067,19 +2395,30 @@ def parse_rfq(text: str) -> dict:
         # Tier 1 + Tier 2: Location
         location, loc_state = _extract_location(doc)
 
-        # Cross-Field Sanity Gate
+        # Cross-Field Sanity Gate (tightened to avoid false escalations)
         flagged_fields: list[str] = []
+        field_states: dict[str, str] = {
+            "category": cat_state,
+            "quantity": qty_state,
+            "unit": qty_state,
+            "gsm": "CONFLICT" if gsm_flag else "CLEAN",
+            "micron": "CONFLICT" if mic_flag else "CLEAN",
+            "location": loc_state,
+        }
         if cat_state in {"UNRESOLVED", "CONFLICT"}:
             flagged_fields.append("category")
         if qty_state in {"FLAGGED", "CONFLICT", "UNRESOLVED"}:
-            flagged_fields.append("quantity")
-            if unit is None:
-                flagged_fields.append("unit")
+            if quantity is None or qty_state == "CONFLICT":
+                flagged_fields.append("quantity")
+                if unit is None:
+                    flagged_fields.append("unit")
         if gsm_flag or (category == "film" and gsm is not None and gsm > 200):
             flagged_fields.append("gsm")
         if mic_flag or (category == "corrugated_box" and micron is not None and gsm is None):
             flagged_fields.append("micron")
-        if loc_state in {"UNRESOLVED", "FLAGGED"}:
+        if loc_state == "FLAGGED" or (
+            loc_state == "UNRESOLVED" and location is None and _has_plausible_loc_hint(doc)
+        ):
             flagged_fields.append("location")
 
         result: dict[str, Any] = {
@@ -2091,9 +2430,11 @@ def parse_rfq(text: str) -> dict:
             "location": location,
         }
 
-        # Tier 3: Optional Local CPU GGUF Fallback (DISABLED — uncomment to re-enable)
-        # if flagged_fields:
-        #     result = _TIER3_FALLBACK.resolve_flagged(doc.raw, result, flagged_fields)
+        # Tier 3: Optional Local CPU GGUF Fallback (auto-on when model is present)
+        if flagged_fields:
+            result = _TIER3_FALLBACK.resolve_flagged(
+                doc.raw, result, flagged_fields, field_states=field_states
+            )
 
         return _validate_output(result)
     except Exception:

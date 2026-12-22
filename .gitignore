@@ -1,0 +1,15 @@
+# Local LLM weights & manifests (never push to GitHub)
+models/
+*.gguf
+*.onnx
+*.safetensors
+
+# Virtual environments & caches
+.venv/
+.venv-llm/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local trace outputs
+trace_out.jsonl
